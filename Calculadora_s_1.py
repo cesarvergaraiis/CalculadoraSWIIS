@@ -47,7 +47,43 @@ def redondear_a_media_hora(dt):
     elif minutos < 45: return dt.replace(minute=30, second=0, microsecond=0)
     else: return (dt + timedelta(hours=1)).replace(minute=0, second=0, microsecond=0)
 
-@st.cache_data
+def normalizar_pais(p):
+    val = str(p).strip().upper()
+    mapa = {
+        "CHILE": "CL",
+        "ARGENTINA": "AR",
+        "MEXICO": "MX",
+        "MÉXICO": "MX",
+        "TODOS": "ALL",
+        "LATAM": "ALL"
+    }
+    return mapa.get(val, val)
+
+def parsear_fecha(val):
+    if pd.isna(val) or str(val).strip() == "":
+        return None
+    if isinstance(val, datetime):
+        return val.date()
+    if hasattr(val, "date"):
+        return val.date()
+    s = str(val).strip()
+    if len(s) >= 10 and s[4] == "-" and s[:4].isdigit():
+        return pd.to_datetime(s).date()
+    return pd.to_datetime(s, dayfirst=True).date()
+
+def normalizar_hora(t):
+    if pd.isna(t) or str(t).strip() == "":
+        return None
+    if isinstance(t, time): return t
+    if isinstance(t, datetime): return t.time()
+    if isinstance(t, str):
+        t_str = t.strip()
+        for fmt in ("%H:%M:%S", "%H:%M"):
+            try: return datetime.strptime(t_str, fmt).time()
+            except ValueError: continue
+    return None
+
+@st.cache_data(ttl=60)
 def cargar_datos():
     conn = st.connection("gsheets", type=GSheetsConnection)
     df = conn.read(spreadsheet=URL_SHEET, worksheet="1594771444")
@@ -59,40 +95,58 @@ def cargar_datos():
     df_staff = df.iloc[:, [17, 19, 20, 21]].copy()
     df_staff.columns = ['Nombre', 'Rol', 'Pais', 'Estatus']
     df_activo = df_staff[df_staff['Estatus'].astype(str).str.upper() == 'YES'].dropna(subset=['Nombre'])
+
     df_idiomas = df.iloc[:, [4, 5, 6, 7, 8, 9]].copy()
     df_idiomas.columns = ['Nombre', 'H_Ini', 'H_Fin', 'Dias', 'F_Ini', 'F_Fin']
     df_idiomas = df_idiomas.dropna(subset=['Nombre', 'Dias'])
+
+    # Columnas L a P: Fechas especiales sin cobertura | Fecha inicio2 | Fecha Fin2 | Hora inicio2 | Hora Fin2
+    df_especiales = df.iloc[:, [11, 12, 13, 14, 15]].copy()
+    df_especiales.columns = ['Pais', 'F_Ini', 'F_Fin', 'H_Ini', 'H_Fin']
+    df_especiales = df_especiales.dropna(subset=['Pais', 'F_Ini'])
+
     placeholder = "Seleccione un colaborador"
     lista_sw = [placeholder] + sorted(df_activo[df_activo['Rol'].astype(str).str.upper() == 'SW']['Nombre'].tolist())
     lista_qa = [placeholder] + sorted(df_activo[df_activo['Rol'].astype(str).str.upper() == 'QA']['Nombre'].tolist())
-    return lista_sw, lista_qa, feriados, df_activo, df_idiomas
-
-def normalizar_hora(t):
-    if isinstance(t, time): return t
-    if isinstance(t, datetime): return t.time()
-    if isinstance(t, str):
-        try: return datetime.strptime(t, "%H:%M:%S").time()
-        except: return datetime.strptime(t, "%H:%M").time()
-    return t
+    return lista_sw, lista_qa, feriados, df_activo, df_idiomas, df_especiales
 
 def obtener_clase_hoy(fecha_dt, nombre, df_idiomas):
     if not nombre or nombre == "Seleccione un colaborador": return None, None
     clases = df_idiomas[df_idiomas['Nombre'] == nombre]
     dias_map = {"lunes": 0, "martes": 1, "miercoles": 2, "miércoles": 2, "jueves": 3, "viernes": 4}
     for _, clase in clases.iterrows():
-        f_ini = pd.to_datetime(clase['F_Ini']).date()
-        f_fin = pd.to_datetime(clase['F_Fin']).date()
-        if f_ini <= fecha_dt.date() <= f_fin:
+        f_ini = parsear_fecha(clase['F_Ini'])
+        f_fin = parsear_fecha(clase['F_Fin'])
+        if f_ini and f_fin and (f_ini <= fecha_dt.date() <= f_fin):
             if any(d for d, n in dias_map.items() if d in str(clase['Dias']).lower() and n == fecha_dt.weekday()):
                 return normalizar_hora(clase['H_Ini']), normalizar_hora(clase['H_Fin'])
     return None, None
 
-def calcular_entrega(fecha_inicio, horas_objetivo, lista_feriados, nombre_sw, nombre_qa, df_idiomas, horas_totales_proyecto):
+def obtener_bloqueos_especiales_hoy(fecha_dt, pais, df_especiales):
+    if df_especiales.empty or not pais:
+        return []
+    pais_norm = normalizar_pais(pais)
+    bloqueos = []
+    for _, fila in df_especiales.iterrows():
+        pais_fila = normalizar_pais(fila['Pais'])
+        if pais_fila not in (pais_norm, "ALL"):
+            continue
+        f_ini = parsear_fecha(fila['F_Ini'])
+        f_fin = parsear_fecha(fila['F_Fin']) or f_ini
+        if f_ini and (f_ini <= fecha_dt.date() <= f_fin):
+            h_ini = normalizar_hora(fila['H_Ini']) or time(0, 0)
+            h_fin = normalizar_hora(fila['H_Fin']) or time(23, 59)
+            etiqueta = f"{fecha_dt.strftime('%d-%m-%Y')} ({h_ini.strftime('%H:%M')} - {h_fin.strftime('%H:%M')})"
+            bloqueos.append((h_ini, h_fin, etiqueta))
+    return bloqueos
+
+def calcular_entrega(fecha_inicio, horas_objetivo, lista_feriados, pais_sw, nombre_sw, nombre_qa, df_idiomas, df_especiales, horas_totales_proyecto):
     fecha_actual = fecha_inicio
     horas_restantes = float(horas_objetivo)
     umbral_qa_horas = horas_totales_proyecto / 2
-    
+
     feriado_det, clase_sw_det, clase_qa_det = False, False, False
+    especiales_det = []
     horas_trabajadas_acumuladas = 0.0
 
     while horas_restantes > 0:
@@ -106,7 +160,7 @@ def calcular_entrega(fecha_inicio, horas_objetivo, lista_feriados, nombre_sw, no
         h_ini_lab, h_fin_lab = (START_FRI, END_FRI) if (es_viernes and es_verano) else (START_NORMAL, END_NORMAL)
         inicio_j = datetime.combine(fecha_actual.date(), h_ini_lab)
         fin_j = datetime.combine(fecha_actual.date(), h_fin_lab)
-        
+
         if fecha_actual < inicio_j: fecha_actual = inicio_j
         if fecha_actual >= fin_j:
             fecha_actual = (fecha_actual + timedelta(days=1)).replace(hour=9, minute=30, second=0)
@@ -118,9 +172,27 @@ def calcular_entrega(fecha_inicio, horas_objetivo, lista_feriados, nombre_sw, no
             fecha_actual = alm_fin
             continue
 
+        # Fechas/horarios especiales sin cobertura por país
+        hitos_especiales = []
+        salto_especial = False
+        for esp_ini, esp_fin, etiqueta in obtener_bloqueos_especiales_hoy(fecha_actual, pais_sw, df_especiales):
+            b_ini = datetime.combine(fecha_actual.date(), esp_ini)
+            b_fin = datetime.combine(fecha_actual.date(), esp_fin)
+            if b_ini <= fecha_actual < b_fin:
+                if etiqueta not in especiales_det:
+                    especiales_det.append(etiqueta)
+                fecha_actual = b_fin
+                salto_especial = True
+                break
+            elif fecha_actual < b_ini:
+                hitos_especiales.append(b_ini)
+
+        if salto_especial:
+            continue
+
         hitos_clases = []
         # SW: Ajuste incondicional
-        sw_h_ini, sw_h_fin = obtener_clase_hoy(fecha_actual, nombre_dev, df_idiomas)
+        sw_h_ini, sw_h_fin = obtener_clase_hoy(fecha_actual, nombre_sw, df_idiomas)
         if sw_h_ini:
             c_ini_sw = datetime.combine(fecha_actual.date(), sw_h_ini)
             c_fin_sw = datetime.combine(fecha_actual.date(), sw_h_fin)
@@ -142,24 +214,24 @@ def calcular_entrega(fecha_inicio, horas_objetivo, lista_feriados, nombre_sw, no
                     continue
                 elif fecha_actual < c_ini_qa: hitos_clases.append(c_ini_qa)
 
-        prox_hito = min([fin_j] + ([alm_ini] if fecha_actual < alm_ini else []) + hitos_clases)
+        prox_hito = min([fin_j] + ([alm_ini] if fecha_actual < alm_ini else []) + hitos_clases + hitos_especiales)
         disponible = (prox_hito - fecha_actual).total_seconds() / 3600
 
         if horas_restantes <= disponible:
             res = fecha_actual + timedelta(hours=horas_restantes)
-            return redondear_a_media_hora(res), feriado_det, clase_sw_det, clase_qa_det
+            return redondear_a_media_hora(res), feriado_det, clase_sw_det, clase_qa_det, especiales_det
         else:
             horas_restantes -= disponible
             horas_trabajadas_acumuladas += disponible
             fecha_actual = prox_hito
-            
-    return redondear_a_media_hora(fecha_actual), feriado_det, clase_sw_det, clase_qa_det
+
+    return redondear_a_media_hora(fecha_actual), feriado_det, clase_sw_det, clase_qa_det, especiales_det
 
 # --- INTERFAZ ---
 st.title("🗓️ SW Calculator IIS - Latam🧮")
 
 try:
-    lista_sw, lista_qa, todos_feriados, df_staff, df_idiomas = cargar_datos()
+    lista_sw, lista_qa, todos_feriados, df_staff, df_idiomas, df_especiales = cargar_datos()
     col_a, col_b = st.columns(2)
     with col_a: nombre_dev = st.selectbox("Seleccionar SW", lista_sw)
     with col_b: nombre_qa = st.selectbox("Seleccionar QA", lista_qa)
@@ -175,16 +247,25 @@ try:
             dt_inicio = datetime.combine(f_inicio, h_inicio)
             hitos_dict = {"Feedback": 0.25, "Materiales": 0.50, "Dummy": 0.75, "1st Link": 1.00}
             fechas_finales, f_fnd, sw_c_fnd, qa_c_fnd = [], False, False, False
+            esp_detectados = []
 
             for h, p in hitos_dict.items():
                 h_obj = min(horas_totales * p, 8.0) if h == "Feedback" else horas_totales * p
-                res, f, c_sw, c_qa = calcular_entrega(dt_inicio, h_obj, todos_feriados.get(pais, []), nombre_dev, nombre_qa, df_idiomas, horas_totales)
+                res, f, c_sw, c_qa, esp_list = calcular_entrega(
+                    dt_inicio, h_obj, todos_feriados.get(pais, []), pais,
+                    nombre_dev, nombre_qa, df_idiomas, df_especiales, horas_totales
+                )
                 fechas_finales.append(res.strftime("%d-%m-%Y %H:%M"))
                 if f: f_fnd = True
                 if c_sw: sw_c_fnd = True
                 if c_qa: qa_c_fnd = True
+                for item in esp_list:
+                    if item not in esp_detectados:
+                        esp_detectados.append(item)
 
             if f_fnd: st.warning(f"📌 Feriado detectado en {pais}.")
+            if esp_detectados:
+                st.warning(f"⏰ Ajuste por fecha especial sin cobertura en {pais}: {', '.join(esp_detectados)}.")
             if sw_c_fnd: st.warning(f"💻 Ajuste por clase del SW ({nombre_dev}).")
             if qa_c_fnd: st.warning(f"🔍 Ajuste por clase del QA ({nombre_qa}) en la 2da mitad.")
 
@@ -194,10 +275,7 @@ try:
             st.info(mensaje)
 
     st.markdown("---")
-
-    st.button("v1.5 - IIS Latam SW Team", type="secondary")
-    #mensaje = reco(random.choice(reco_reco))
-    #st.info(mensaje)
+    st.button("v1.6 - IIS Latam SW Team", type="secondary")
 
 except Exception as e:
     st.error(f"Error: {e}")
