@@ -275,7 +275,7 @@ try:
             st.info(mensaje)
 
     st.markdown("---")
-    st.button("v1.6 - IIS Latam SW Team", type="secondary")
+    st.button("v1.7 - IIS Latam SW Team", type="secondary")
 
 except Exception as e:
     st.error(f"Error: {e}")
